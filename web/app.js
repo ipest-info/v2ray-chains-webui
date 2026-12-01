@@ -168,7 +168,18 @@ function render() {
          ${url ? `<br><a href="${esc(url)}">${esc(url)}</a>` : ''}`;
 
   const sf = $('#settingsForm');
-  if (document.activeElement !== sf.download_url) sf.download_url.value = S.settings.download_url || '';
+  if (!sf.contains(document.activeElement)) {
+    sf.download_url.value = S.settings.download_url || '';
+    // 可选的代理：开了对外 SOCKS 入口的节点、SOCKS5 出口代理、自定义地址
+    const opts = [['', '不使用代理']]
+      .concat(S.nodes.filter((n) => n.conf.socks_enabled && n.conf.socks_listen !== 'local').map((n) => ['node:' + n.id, `节点「${n.name}」的 SOCKS 入口`]))
+      .concat(S.exits.filter((x) => x.protocol === 'socks').map((x) => ['exit:' + x.id, `出口代理「${x.name}」`]))
+      .concat([['custom', '自定义 SOCKS5 代理']]);
+    sf.install_proxy.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('');
+    sf.install_proxy.value = S.settings.install_proxy || '';
+    $('#installProxyCustom').classList.toggle('hidden', sf.install_proxy.value !== 'custom');
+    $('#installProxySaved').textContent = S.settings.install_proxy_host ? `（已保存：${S.settings.install_proxy_host}；留空则不修改）` : '';
+  }
   const pf = $('#passwordForm');
   if (!pf.username.value) pf.username.value = S.admin;
 }
@@ -579,6 +590,22 @@ function confDialog(n) {
     <label class="check"><input type="checkbox" name="allow_private" ${c.allow_private ? 'checked' : ''}>作为出口时允许访问私有地址段（默认禁止，防止用户访问节点内网）</label>
     <label class="check"><input type="checkbox" name="no_access_log" ${c.no_access_log ? 'checked' : ''}>不写访问日志（默认每个连接记一条到 /var/log/v2ray/access.log；错误日志始终写入 error.log）</label>
     <label class="check"><input type="checkbox" name="legacy_vmess" ${c.legacy_vmess ? 'checked' : ''}>兼容旧版 VMess 客户端（alterId 不为 0 的老配置；<strong>不安全</strong>，仅在用户暂时无法更新客户端配置时开启）</label>
+    <fieldset style="margin-top:12px"><legend>SOCKS 代理入口（从本节点直接出网的 SOCKS5 代理）</legend>
+      <label class="check"><input type="checkbox" name="socks_enabled" ${c.socks_enabled ? 'checked' : ''}>开启</label>
+      <div class="row">
+        <label>监听范围<select name="socks_listen">
+          <option value="local">仅本机（127.0.0.1）</option>
+          <option value="internal" ${c.socks_listen === 'internal' ? 'selected' : ''}>内网地址${n.internal_addr ? '（' + esc(n.internal_addr) + '）' : '（节点未填写）'}</option>
+          <option value="all" ${c.socks_listen === 'all' ? 'selected' : ''}>所有地址（公网可达）</option></select></label>
+        <label>端口<input name="socks_port" type="number" min="1" max="65535" value="${c.socks_port || 1080}"></label>
+      </div>
+      <div class="row">
+        <label>用户名<input name="socks_user" value="${esc(c.socks_user || 'proxy')}" autocomplete="off"></label>
+        <label>密码（留空自动生成）<input name="socks_pass" value="${esc(c.socks_pass)}" autocomplete="off" class="mono"></label>
+      </div>
+      <p class="hint" style="margin:0">始终需要用户名密码，不支持 UDP。可以在「设置」里选它作为安装 / 升级时的下载代理（需要监听内网地址或所有地址）。
+        监听「所有地址」时任何知道密码的人都能用这台节点上网，建议优先用内网地址，或在安全组里限制来源 IP。</p>
+    </fieldset>
     <label style="margin-top:12px">自定义 JSON（高级，可选）
       <textarea name="extra" class="code" spellcheck="false" placeholder='{"policy": {...}, "inbounds": [...], "outbounds": [...], "routing": {"rules": [...]}}'>${esc(c.extra)}</textarea></label>
     <p class="hint">合并规则：<code>inbounds</code> / <code>outbounds</code> 追加在线路生成的配置之后；<code>routing.rules</code> 插在最前面优先匹配；其它顶层字段（如 <code>policy</code>、<code>dns</code>、<code>log</code>）整体覆盖。保存后用「预览配置」查看结果，再「同步配置」下发。</p>`,
@@ -586,7 +613,9 @@ function confDialog(n) {
     await api('PUT', `/api/nodes/${n.id}/conf`, {
       log_level: f.log_level.value,
       dns: f.dns.value.split(/[,，\s]+/).filter(Boolean),
-      sniffing: f.sniffing.checked, allow_private: f.allow_private.checked, no_access_log: f.no_access_log.checked, legacy_vmess: f.legacy_vmess.checked, extra: f.extra.value,
+      sniffing: f.sniffing.checked, allow_private: f.allow_private.checked, no_access_log: f.no_access_log.checked, legacy_vmess: f.legacy_vmess.checked,
+      socks_enabled: f.socks_enabled.checked, socks_listen: f.socks_listen.value, socks_port: +f.socks_port.value || 0,
+      socks_user: f.socks_user.value, socks_pass: f.socks_pass.value, extra: f.extra.value,
     });
   });
 }
@@ -919,10 +948,14 @@ document.addEventListener('click', async (e) => {
 
 $('#applyAll').addEventListener('click', () => startTask('/api/apply-all').catch((e) => toast(e.message)));
 
+$('#settingsForm').install_proxy.addEventListener('change', (e) => $('#installProxyCustom').classList.toggle('hidden', e.target.value !== 'custom'));
 $('#settingsForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
-    await api('PUT', '/api/settings', { download_url: e.target.download_url.value });
+    const f = e.target;
+    await api('PUT', '/api/settings', { download_url: f.download_url.value, install_proxy: f.install_proxy.value, install_proxy_url: f.install_proxy_url.value.trim() });
+    f.install_proxy_url.value = '';
+    document.activeElement.blur();
     toast('已保存');
     await refresh();
   } catch (err) { toast(err.message); }

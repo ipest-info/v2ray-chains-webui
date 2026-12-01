@@ -49,8 +49,15 @@ type NodeConf struct {
 	Sniffing     bool     `json:"sniffing"`      // 入站流量嗅探（http / tls）
 	AllowPrivate bool     `json:"allow_private"` // 作为出口时允许访问私有地址段
 	NoAccessLog  bool     `json:"no_access_log"` // 不写访问日志（默认每个连接记一条）
-	LegacyVMess  bool     `json:"legacy_vmess"`  // 接受旧版（非 AEAD，alterId 不为 0）VMess 客户端，不安全
-	Extra        string   `json:"extra"`         // 追加 / 覆盖的自定义 JSON
+	// SOCKS 代理入口：从本节点直接出网的 SOCKS5 代理，始终要求用户名密码。
+	SocksEnabled bool   `json:"socks_enabled"`
+	SocksListen  string `json:"socks_listen"` // local（仅本机）/ internal（内网地址）/ all（所有地址）
+	SocksPort    int    `json:"socks_port"`
+	SocksUser    string `json:"socks_user"`
+	SocksPass    string `json:"socks_pass"`
+
+	LegacyVMess bool   `json:"legacy_vmess"` // 接受旧版（非 AEAD，alterId 不为 0）VMess 客户端，不安全
+	Extra       string `json:"extra"`        // 追加 / 覆盖的自定义 JSON
 }
 
 // Exit 是最终出口代理：线路最后一个节点把流量再转交给它（socks / http）。
@@ -134,8 +141,12 @@ type Admin struct {
 }
 
 type Settings struct {
-	DownloadURL string      `json:"download_url"`
-	TLS         TLSSettings `json:"tls"`
+	DownloadURL string `json:"download_url"`
+	// 安装 / 升级时下载用的 SOCKS 代理：空 = 不使用；node:<节点ID> = 某节点的 SOCKS 入口；
+	// exit:<出口ID> = 某个 SOCKS5 出口代理；custom = InstallProxyURL。
+	InstallProxy    string      `json:"install_proxy"`
+	InstallProxyURL string      `json:"install_proxy_url,omitempty"`
+	TLS             TLSSettings `json:"tls"`
 }
 
 const defaultDownloadURL = "https://github.com/v2fly/v2ray-core/releases/latest/download/v2ray-linux-{arch}.zip"

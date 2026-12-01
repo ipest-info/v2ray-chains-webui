@@ -116,8 +116,8 @@ func (m *certManager) covers(domain string) bool {
 
 func (a *App) acmeHome() string { return filepath.Join(a.dataDir, "acme") }
 
-func fetchFile(url, dst string, mode os.FileMode) error {
-	client := &http.Client{Timeout: 60 * time.Second}
+func fetchFile(client *http.Client, url, dst string, mode os.FileMode) error {
+	client.Timeout = 60 * time.Second
 	resp, err := client.Get(url)
 	if err != nil {
 		return err
@@ -160,7 +160,18 @@ func (a *App) ensureAcme(t *Task, cfg TLSSettings) (string, error) {
 			continue
 		}
 		t.logf("下载 %s/%s", base, f)
-		if err := fetchFile(base+"/"+f, dst, 0o700); err != nil {
+		// 配置了「安装 / 升级代理」时先经代理下载，失败再直连。
+		var proxy string
+		a.store.View(func(db *DB) { proxy, _ = installProxyURL(db, "") })
+		err := fmt.Errorf("skip")
+		if proxy != "" {
+			t.logf("经代理 %s 下载", maskProxy(proxy))
+			err = fetchFile(proxyHTTPClient(proxy), base+"/"+f, dst, 0o700)
+		}
+		if err != nil {
+			err = fetchFile(proxyHTTPClient(""), base+"/"+f, dst, 0o700)
+		}
+		if err != nil {
 			return "", fmt.Errorf("下载 %s 失败: %w（可在「acme.sh 下载地址」中更换镜像，或手动放到 %s）", f, err, dst)
 		}
 	}

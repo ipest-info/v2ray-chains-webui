@@ -51,6 +51,7 @@
             <li><b>出口代理的 UDP</b>：在「出口代理」页点「检测 UDP」。代理不支持时，编辑线路选择把 UDP 丢弃，还是改从最后一个节点直接出网。</li>
             <li><b>用户连不上或速度异常</b>：从入口节点开始，逐个点节点的「日志排查」，它会检查服务状态、端口、配置、时间，并解释日志里的常见报错。「带宽监控」页可以看各节点网卡的实时速率。</li>
             <li><b>给用户限速</b>：编辑用户填写上下行限速（Mbit/s）后同步。首次开启会给该用户换一个专属端口，需要让用户更新订阅，并在入口节点安全组放行该端口。</li>
+            <li><b>境内节点下载不了安装包</b>：先在能访问 GitHub 的节点（如香港）的「配置项」里开启 SOCKS 代理入口并同步，再到「设置」里把它选为安装 / 升级代理。</li>
             <li><b>节点连不通</b>：线路页点「检测连通性」逐跳检查；最常见的原因是云厂商安全组没有放行线路端口。</li>
             <li><b>某个节点需要特殊设置</b>：节点的「配置项」可以改日志级别、DNS，或追加自定义 JSON；「预览配置」查看最终下发的内容。</li>
           </ul>
@@ -170,10 +171,15 @@
         <button type="button" id="tlsIssue">申请 / 续期证书</button>
       </form>
       <form id="settingsForm" class="card narrow">
-        <h3>v2ray 下载地址</h3>
+        <h3>v2ray 安装与升级</h3>
         <label>安装包地址（<code>{arch}</code> 会替换为 <code>64</code> 或 <code>arm64-v8a</code>）
           <input name="download_url" required></label>
-        <p class="hint">节点自己下载失败时，会自动改由其它节点（如香港）下载后中转过去。</p>
+        <label>安装 / 升级时使用的 SOCKS 代理
+          <select name="install_proxy"></select></label>
+        <label id="installProxyCustom" class="hidden">自定义代理地址 <span id="installProxySaved"></span>
+          <input name="install_proxy_url" placeholder="socks5://用户:密码@地址:端口" autocomplete="off"></label>
+        <p class="hint">选了代理后，节点安装 / 升级 v2ray 以及后台下载 acme.sh 都先经该代理下载，失败再直连；仍然失败时，节点安装包会改由其它节点下载后中转过去。
+          要用某个节点当代理，先在该节点的「配置项」里开启 SOCKS 代理入口（监听内网地址或所有地址）。</p>
         <button class="primary" type="submit">保存</button>
       </form>
       <form id="passwordForm" class="card narrow">

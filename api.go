@@ -254,10 +254,19 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) (any, error
 
 func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct {
-		DownloadURL string `json:"download_url"`
+		DownloadURL     string `json:"download_url"`
+		InstallProxy    string `json:"install_proxy"`
+		InstallProxyURL string `json:"install_proxy_url"` // 自定义代理；留空表示保持已保存的地址
 	}
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
+	}
+	if in.InstallProxyURL != "" {
+		u, err := parseProxyURL(in.InstallProxyURL)
+		if err != nil {
+			return nil, bad("%v", err)
+		}
+		in.InstallProxyURL = u
 	}
 	in.DownloadURL = strings.TrimSpace(in.DownloadURL)
 	if in.DownloadURL == "" {
@@ -267,7 +276,31 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) (any, error) 
 	if !strings.HasPrefix(in.DownloadURL, "https://") {
 		return nil, bad("下载地址必须以 https:// 开头")
 	}
-	return nil, a.store.Update(func(db *DB) error { db.Settings.DownloadURL = in.DownloadURL; return nil })
+	return nil, a.store.Update(func(db *DB) error {
+		switch p := in.InstallProxy; {
+		case p == "":
+		case p == "custom":
+			if in.InstallProxyURL == "" && db.Settings.InstallProxyURL == "" {
+				return bad("请填写自定义代理地址")
+			}
+		case strings.HasPrefix(p, "node:"):
+			n := db.node(strings.TrimPrefix(p, "node:"))
+			if n == nil || socksInbound(n) == nil || n.Conf.SocksListen == "local" {
+				return bad("所选节点没有开启可供其它机器使用的 SOCKS 入口")
+			}
+		case strings.HasPrefix(p, "exit:"):
+			if e := db.exit(strings.TrimPrefix(p, "exit:")); e == nil || e.Protocol != "socks" {
+				return bad("所选出口代理不存在或不是 SOCKS5")
+			}
+		default:
+			return bad("安装 / 升级代理设置不正确")
+		}
+		db.Settings.DownloadURL, db.Settings.InstallProxy = in.DownloadURL, in.InstallProxy
+		if in.InstallProxyURL != "" {
+			db.Settings.InstallProxyURL = in.InstallProxyURL
+		}
+		return nil
+	})
 }
 
 // ---------- 总览 ----------
@@ -347,15 +380,19 @@ func (a *App) state(w http.ResponseWriter, r *http.Request) (any, error) {
 		exits = append(exits, v)
 	}
 	return obj{
-		"admin":    db.Admin.Username,
-		"version":  version,
-		"settings": obj{"download_url": db.Settings.DownloadURL},
-		"tls":      a.tlsState(db.Settings.TLS),
-		"nodes":    nodes,
-		"chains":   chains,
-		"exits":    exits,
-		"users":    users,
-		"tasks":    a.tasks.List(),
+		"admin":   db.Admin.Username,
+		"version": version,
+		"settings": obj{
+			"download_url": db.Settings.DownloadURL, "install_proxy": db.Settings.InstallProxy,
+			// 自定义代理地址里可能带密码，只返回主机部分
+			"install_proxy_host": maskProxyOrEmpty(db.Settings.InstallProxyURL),
+		},
+		"tls":    a.tlsState(db.Settings.TLS),
+		"nodes":  nodes,
+		"chains": chains,
+		"exits":  exits,
+		"users":  users,
+		"tasks":  a.tasks.List(),
 	}, nil
 }
 
@@ -656,6 +693,15 @@ func (a *App) saveNodeConf(w http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, bad("自定义 JSON %v", err)
 	}
 	return nil, a.store.Update(func(db *DB) error {
+		if n := db.node(id); n != nil {
+			if err := validateSocksConf(db, n, &in); err != nil {
+				return err
+			}
+			// 关掉或改成仅本机后，它就不能再当「安装 / 升级代理」了
+			if db.Settings.InstallProxy == "node:"+id && (!in.SocksEnabled || in.SocksListen == "local") {
+				db.Settings.InstallProxy = ""
+			}
+		}
 		n := db.node(id)
 		if n == nil {
 			return errNotFound
@@ -787,6 +833,9 @@ func (a *App) deleteExit(w http.ResponseWriter, r *http.Request) (any, error) {
 		for i, e := range db.Exits {
 			if e.ID == id {
 				db.Exits = append(db.Exits[:i], db.Exits[i+1:]...)
+				if db.Settings.InstallProxy == "exit:"+id {
+					db.Settings.InstallProxy = ""
+				}
 				return nil
 			}
 		}

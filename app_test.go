@@ -800,3 +800,193 @@ func TestStoreUpdateIsAtomic(t *testing.T) {
 		t.Errorf("成功的修改应保留: %+v", db.Chains)
 	}
 }
+
+// startSOCKS5 是一个只用于测试的 SOCKS5 服务器（用户名密码认证，仅 CONNECT），返回地址和经它建立的连接数。
+func startSOCKS5(t *testing.T, user, pass string) (string, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	var used atomic.Int32
+	read := func(c net.Conn, n int) []byte {
+		b := make([]byte, n)
+		if _, err := io.ReadFull(c, b); err != nil {
+			return nil
+		}
+		return b
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				h := read(c, 2)
+				if h == nil || read(c, int(h[1])) == nil {
+					return
+				}
+				c.Write([]byte{5, 2}) // 要求用户名密码
+				a := read(c, 2)
+				if a == nil {
+					return
+				}
+				u := read(c, int(a[1]))
+				pl := read(c, 1)
+				if u == nil || pl == nil {
+					return
+				}
+				p := read(c, int(pl[0]))
+				if string(u) != user || string(p) != pass {
+					c.Write([]byte{1, 1})
+					return
+				}
+				c.Write([]byte{1, 0})
+				req := read(c, 4)
+				if req == nil || req[1] != 1 {
+					return
+				}
+				var host string
+				switch req[3] {
+				case 1:
+					host = net.IP(read(c, 4)).String()
+				case 3:
+					l := read(c, 1)
+					host = string(read(c, int(l[0])))
+				default:
+					return
+				}
+				pb := read(c, 2)
+				up, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(pb[0])<<8|int(pb[1]))))
+				if err != nil {
+					c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer up.Close()
+				used.Add(1)
+				c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+				go io.Copy(up, c)
+				io.Copy(c, up)
+			}()
+		}
+	}()
+	return ln.Addr().String(), &used
+}
+
+func TestSocksInboundAndInstallProxy(t *testing.T) {
+	db := testDB()
+	hk := db.node("hk")
+
+	// 未开启时没有入站；开启后要求密码、不开 UDP、绑定内网地址，并受私有地址限制。
+	if socksInbound(hk) != nil {
+		t.Fatal("默认不应有 SOCKS 入站")
+	}
+	conf := NodeConf{SocksEnabled: true, SocksListen: "internal", SocksPort: 1080}
+	if err := validateSocksConf(db, hk, &conf); err != nil {
+		t.Fatal(err)
+	}
+	if conf.SocksUser == "" || len(conf.SocksPass) < 16 {
+		t.Errorf("应自动生成凭据: %+v", conf)
+	}
+	hk.Conf = conf
+	cfg, ports := buildConfig(db, "hk")
+	var in obj
+	for _, x := range cfg["inbounds"].([]any) {
+		if x.(obj)["tag"] == "socks-in" {
+			in = x.(obj)
+		}
+	}
+	if in == nil || in["listen"] != "10.0.0.2" || in["settings"].(obj)["auth"] != "password" || in["settings"].(obj)["udp"] != false {
+		t.Errorf("SOCKS 入站 = %v", in)
+	}
+	if len(ports) != 2 {
+		t.Errorf("对外监听的 SOCKS 端口应在放行列表里: %v", ports)
+	}
+	s, _ := configJSON(db, "hk")
+	if !strings.Contains(s, `"socks-in"`) || !strings.Contains(s, "geoip:private") {
+		t.Errorf("SOCKS 入口应有路由规则并受私有地址限制:\n%s", s)
+	}
+	// 与线路端口冲突、内网监听但没有内网 IP 都应拒绝。
+	if err := validateSocksConf(db, hk, &NodeConf{SocksEnabled: true, SocksListen: "all", SocksPort: 20001}); err == nil {
+		t.Error("与线路端口冲突应报错")
+	}
+	if err := validateSocksConf(db, db.node("sg"), &NodeConf{SocksEnabled: true, SocksListen: "internal", SocksPort: 1080}); err == nil {
+		t.Error("没有内网地址时不能监听内网")
+	}
+	// 仅本机监听的端口不对外放行。
+	hk.Conf.SocksListen = "local"
+	if _, ports := buildConfig(db, "hk"); len(ports) != 1 {
+		t.Errorf("仅本机监听时不应放行端口: %v", ports)
+	}
+	hk.Conf.SocksListen = "internal"
+
+	// 安装代理解析：指向香港的 SOCKS 入口；香港自己安装时不绕自己。
+	db.Settings.InstallProxy = "node:hk"
+	proxy, _ := installProxyURL(db, "gz")
+	want := "socks5h://" + conf.SocksUser + ":" + conf.SocksPass + "@10.0.0.2:1080"
+	if proxy != want {
+		t.Errorf("proxy = %q, want %q", proxy, want)
+	}
+	if p, _ := installProxyURL(db, "hk"); p != "" {
+		t.Errorf("节点不应经自己的入口下载: %q", p)
+	}
+	db.Exits = []*Exit{{ID: "e1", Name: "x", Protocol: "socks", Address: "9.9.9.9", Port: 1080, Username: "u", Password: "p@ss:word"}}
+	db.Settings.InstallProxy = "exit:e1"
+	if p, _ := installProxyURL(db, "gz"); p != "socks5h://u:p%40ss%3Aword@9.9.9.9:1080" {
+		t.Errorf("出口代理 = %q", p)
+	}
+	db.Exits[0].Protocol = "http"
+	if p, _ := installProxyURL(db, "gz"); p != "" {
+		t.Error("HTTP 出口不能作为安装代理")
+	}
+
+	if u, err := parseProxyURL(" socks5://a:b@1.2.3.4:1080 "); err != nil || u != "socks5h://a:b@1.2.3.4:1080" {
+		t.Errorf("parseProxyURL = %q, %v", u, err)
+	}
+	for _, bad := range []string{"http://1.2.3.4:8080", "socks5://1.2.3.4", "1.2.3.4:1080", "socks5://1.2.3.4:1080/x"} {
+		if _, err := parseProxyURL(bad); err == nil {
+			t.Errorf("%q 应被拒绝", bad)
+		}
+	}
+}
+
+// 下载确实经过 SOCKS 代理：后台自己的 HTTP 客户端，以及节点上通过标准输入拿到代理配置的 curl。
+func TestDownloadThroughSOCKS(t *testing.T) {
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "#!/bin/sh\necho ok\n")
+	}))
+	defer web.Close()
+	addr, used := startSOCKS5(t, "proxy", "s3cret-pw")
+	proxy := "socks5h://proxy:s3cret-pw@" + addr
+
+	dst := t.TempDir() + "/f.sh"
+	if err := fetchFile(proxyHTTPClient(proxy), web.URL+"/acme.sh", dst, 0o700); err != nil {
+		t.Fatalf("经代理下载失败: %v", err)
+	}
+	if used.Load() != 1 {
+		t.Errorf("后台下载没有经过代理，used = %d", used.Load())
+	}
+	if err := fetchFile(proxyHTTPClient("socks5h://proxy:wrong@"+addr), web.URL+"/acme.sh", dst, 0o700); err == nil {
+		t.Error("代理密码错误时应失败")
+	}
+
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("没有 curl")
+	}
+	out := t.TempDir() + "/z"
+	run := func(p string) error {
+		cmd := exec.Command("bash", "-c", "curl -K - -fsS --noproxy '' --connect-timeout 5 -o "+out+" "+shq(web.URL+"/x"))
+		cmd.Stdin = strings.NewReader(curlProxyConfig(p))
+		cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/local/bin"}
+		return cmd.Run()
+	}
+	if err := run(proxy); err != nil || used.Load() != 2 {
+		t.Errorf("curl 经代理下载: err=%v used=%d", err, used.Load())
+	}
+	if err := run(""); err != nil || used.Load() != 2 {
+		t.Errorf("没有代理配置时 curl 应直连: err=%v used=%d", err, used.Load())
+	}
+}

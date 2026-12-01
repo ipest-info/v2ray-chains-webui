@@ -22,6 +22,7 @@
 - **传输方式**：每条线路可选 TCP、WebSocket 或 WebSocket + TLS，各节点和用户链接自动保持一致。
 - **按用户限速**：给单个用户设置上下行速率上限，在入口节点上用 Linux tc 实现。
 - **日志排查**：一键检查节点的 SSH、服务状态、端口监听、配置校验、时间偏差，并解释 v2ray 日志里的常见报错。
+- **SOCKS 代理入口与下载代理**：任一节点可开启一个带密码的 SOCKS5 入口；安装 / 升级时可以指定经某个 SOCKS 代理下载。
 - **安装包中转**：节点自己下载 v2ray 失败时（境内访问 GitHub 不通），自动改由其它节点下载后经 SSH 中转过去。
 
 ## 典型场景：广州 →（专线内网）→ 香港 →（公网）→ 新加坡
@@ -64,12 +65,19 @@ curl -fsSL https://github.com/ipest-info/v2ray-chains-webui/releases/latest/down
 | `INSTALL_DIR` | 安装目录，默认 `/opt/v2ray-chains-webui` |
 | `GITHUB_PROXY` | 下载加速前缀（服务器访问 GitHub 困难时使用） |
 | `PKG` | 使用本地已下载的安装包，不联网下载 |
+| `PROXY` | 下载时使用的代理，例如 `socks5h://用户:密码@地址:端口` |
 | `GITHUB_TOKEN` | 仓库为私有时用于下载发布包的访问令牌 |
 
 服务器访问不了 GitHub 时，可以在别处从发布页下载 `install.sh` 和对应架构的 `.tar.gz`，传到服务器后离线安装：
 
 ```bash
 PKG=./v2ray-chains-webui_linux_amd64.tar.gz bash install.sh
+```
+
+经 SOCKS 代理安装或升级后台（`install.sh` 本身和安装包都走代理）：
+
+```bash
+curl -fsSL -x 'socks5h://用户:密码@地址:端口' https://github.com/ipest-info/v2ray-chains-webui/releases/latest/download/install.sh | PROXY='socks5h://用户:密码@地址:端口' bash
 ```
 
 卸载（保留数据目录）：
@@ -184,6 +192,15 @@ docker compose up -d --build
   - 限速是「超速丢包」（police），不是排队整形，实际速率会在设定值附近波动，略低于设定值是正常的。
   - 需要节点有 `tc` 命令（iproute2）且内核带 `act_police` 以及 `cls_flower` 或 `cls_u32` 模块（主流发行版默认都有）。
     规则没能生效时同步任务会明确报失败。节点列表的「清除限速」可以立即移除该节点上的全部限速规则。
+- **SOCKS 代理入口**：在节点「配置项」里开启后，该节点的 v2ray 会多一个 SOCKS5 入站，流量从这个节点直接出网。
+  - 监听范围可选仅本机、内网地址、所有地址；始终要求用户名密码（密码留空会自动生成），不提供 UDP。
+  - 和线路出口一样，默认不能访问节点本机和内网的私有地址。
+  - 监听「所有地址」时，任何知道密码的人都能用这台节点上网，建议优先监听内网地址，或在安全组里限制来源 IP。
+- **安装 / 升级代理**（「设置 → v2ray 安装与升级」）：可选某个节点的 SOCKS 入口、某个 SOCKS5 出口代理，或自定义的 `socks5://` 地址。
+  - 节点安装 / 升级 v2ray 时先经该代理下载，失败再直连，仍失败则由其它节点下载后中转；后台下载 acme.sh 时同样先走代理。
+  - 提供代理的节点自己安装时不会绕自己，直接下载。所以典型顺序是：先装好能直连 GitHub 的节点（如香港）并开启内网 SOCKS 入口、同步配置，
+    再把下载代理指向它，然后安装境内节点。
+  - 代理地址通过标准输入交给节点上的 curl，不出现在进程列表和任务日志里。
 - **传输方式**是线路上的选项，对整条线路生效：
   - **TCP**（默认）：VMess 直接跑在 TCP 上。
   - **WebSocket**：VMess 装在 WebSocket 里，路径由后台随机生成。
