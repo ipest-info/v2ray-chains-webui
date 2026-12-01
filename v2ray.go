@@ -256,6 +256,16 @@ func buildConfig(db *DB, nodeID string) (obj, []int) {
 		}
 	}
 
+	// 节点自己的 SOCKS 代理入口：从本节点直接出网，同样受下面的私有地址限制。
+	if in := socksInbound(node); in != nil {
+		inbounds = append(inbounds, in)
+		rules = append(rules, obj{"type": "field", "inboundTag": []string{"socks-in"}, "outboundTag": "direct"})
+		exitTags = append(exitTags, "socks-in")
+		if node.Conf.SocksListen != "local" && node.Conf.SocksListen != "" {
+			ports = append(ports, node.Conf.SocksPort)
+		}
+	}
+
 	// 出口节点默认禁止用户访问节点本机及其内网。
 	if len(exitTags) > 0 && !conf.AllowPrivate {
 		rules = append([]any{obj{

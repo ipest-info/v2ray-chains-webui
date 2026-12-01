@@ -284,9 +284,23 @@ func (a *App) installNode(t *Task, nodeID string) error {
 	}
 
 	t.logf("下载 %s", url)
-	dl := fmt.Sprintf("curl -fsSL --connect-timeout 15 --max-time 900 -o %s %s && unzip -tq %s >/dev/null || { rm -f %s; exit %d; }",
-		zip, shq(url), zip, zip, errDownload)
-	if err := runSession(conn.Client, dl, nil, t, 16*time.Minute); err != nil {
+	// 配置了「安装 / 升级代理」时先经代理下载，失败再直连。代理地址通过标准输入交给 curl，不出现在进程列表里。
+	dl := func(proxy string) error {
+		cmd := fmt.Sprintf("curl -K - -fsSL --connect-timeout 15 --max-time 900 -o %s %s && unzip -tq %s >/dev/null || { rm -f %s; exit %d; }",
+			zip, shq(url), zip, zip, errDownload)
+		return runSession(conn.Client, cmd, strings.NewReader(curlProxyConfig(proxy)), t, 16*time.Minute)
+	}
+	err = fmt.Errorf("skip")
+	if proxy, desc := installProxyURL(db, nodeID); proxy != "" {
+		t.logf("经%s（%s）下载", desc, maskProxy(proxy))
+		if err = dl(proxy); err != nil {
+			t.logf("经代理下载失败，改为直连")
+		}
+	}
+	if err != nil {
+		err = dl("")
+	}
+	if err != nil {
 		if exitCode(err) != errDownload {
 			return fmt.Errorf("下载失败: %w", err)
 		}

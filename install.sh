@@ -15,6 +15,7 @@
 #   PKG             使用本地已下载的安装包（.tar.gz），不联网下载
 #   GITHUB_PROXY    下载加速前缀，例如 https://ghproxy.example.com/ （访问 GitHub 困难时使用）
 #   GITHUB_TOKEN    仓库为私有时用于下载的访问令牌
+#   PROXY           下载时使用的代理，例如 socks5h://用户:密码@地址:端口
 set -euo pipefail
 
 REPO="ipest-info/v2ray-chains-webui"
@@ -60,6 +61,12 @@ if [ -n "$MISSING" ]; then
   elif need yum; then yum install -y $MISSING >/dev/null
   elif need apk; then apk add --no-cache $MISSING >/dev/null
   else die "无法自动安装$MISSING，请手动安装后重试"; fi
+fi
+
+# 设置了 PROXY 时，本脚本里所有 curl 下载都走该代理（curl 会读取 ALL_PROXY）。
+if [ -n "${PROXY:-}" ]; then
+  export ALL_PROXY="$PROXY"
+  info "下载将经代理 ${PROXY##*@}"
 fi
 
 TMP=$(mktemp -d)
